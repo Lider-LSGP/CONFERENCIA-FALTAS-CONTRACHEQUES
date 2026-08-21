@@ -71,26 +71,50 @@ def read_relatorio_simplificado(file_bytes: bytes) -> tuple[pd.DataFrame, str, d
     if df_raw is None:
         raise RuntimeError(f"Não foi possível ler a planilha simplificada. Erro: {last_err}")
 
-    # Título (linha 0, coluna 0)
-    titulo = str(df_raw.iloc[0, 0]) if pd.notna(df_raw.iloc[0, 0]) else ""
+    # Título (linha 0, coluna 0) — conversão defensiva
+    def _safe_str(v):
+        if v is None:
+            return ""
+        if isinstance(v, float) and pd.isna(v):
+            return ""
+        return str(v).strip()
+
+    titulo = _safe_str(df_raw.iloc[0, 0]) if df_raw.shape[0] > 0 else ""
 
     # Metadados extras (ex.: "Período: 01/06/2026 até 30/06/2026")
     meta = {"titulo": titulo}
     for i in range(min(5, len(df_raw))):
-        cell = df_raw.iloc[i, 0]
-        if isinstance(cell, str) and "Período" in cell:
-            meta["periodo"] = cell.strip()
+        cell = _safe_str(df_raw.iloc[i, 0])
+        if "Período" in cell or "PERÍODO" in cell.upper() or "PERIODO" in cell.upper():
+            meta["periodo"] = cell
             break
 
     # Localizar a linha do cabeçalho de verdade (contém "NOME DO AUSENTE")
+    # Conversão defensiva: forçar cada célula a virar string, mesmo quando
+    # é NaN/None/número (varia entre engines xlrd/openpyxl/calamine).
     header_row_idx = None
     for i in range(min(10, len(df_raw))):
-        row_vals = df_raw.iloc[i].astype(str).str.upper().tolist()
+        row_vals = [
+            ("" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v)).upper()
+            for v in df_raw.iloc[i].tolist()
+        ]
         if any("NOME DO AUSENTE" in v for v in row_vals):
             header_row_idx = i
             break
     if header_row_idx is None:
-        # fallback: linha 1
+        # fallback: procurar por outras palavras-chave do layout
+        for i in range(min(15, len(df_raw))):
+            row_vals = [
+                ("" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v)).upper()
+                for v in df_raw.iloc[i].tolist()
+            ]
+            if any("INSAL" in v for v in row_vals) and any(
+                ("OCORR" in v) or ("COBERTURA" in v) or ("POSTO" in v) for v in row_vals
+            ):
+                header_row_idx = i
+                break
+    if header_row_idx is None:
+        # último recurso: linha 1
         header_row_idx = 1
 
     # Construir df com colunas nomeadas a partir da linha do cabeçalho
