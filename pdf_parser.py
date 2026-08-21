@@ -49,6 +49,13 @@ RE_DIAS_FALTAS_DSR = re.compile(
     re.MULTILINE,
 )
 
+# INSALUBRIDADE (40%, 20%, 10%). Captura também variantes 'INSALUB N% DOENCA/LICNMATERN'.
+# CRÍTICO: não casar com 'DIF INSALUBRIDADE MES ANT' (diferença retroativa).
+RE_INSALUBRIDADE = re.compile(
+    r"^(?:\d+\s+)?INSALUB(?:RIDADE)?\s+(?P<pct>\d{1,3})%",
+    re.MULTILINE,
+)
+
 # CPF no corpo do PDF (backup)
 RE_CPF_CORPO = re.compile(r"\b(\d{3}\.\d{3}\.\d{3}-\d{2})\b")
 
@@ -91,6 +98,8 @@ class ContrachequeInfo:
     dias_faltas_dsr_valor: float = 0.0     # Valor DSR
     dias_faltas_ant_qtd: float = 0.0       # Qtd dias FALTAS MES ANT
     dias_faltas_ant_valor: float = 0.0     # Valor FALTAS MES ANT
+    # Insalubridade
+    insalubridade_pct: Optional[int] = None  # 20, 40, 10 (percentual)
     # Diagnóstico
     erro: Optional[str] = None
     parse_ok: bool = True
@@ -217,6 +226,24 @@ def parse_contracheque(pdf_bytes: bytes, filename: str) -> ContrachequeInfo:
     if m_ant:
         info.dias_faltas_ant_qtd = br_to_float(m_ant.group("ref"))
         info.dias_faltas_ant_valor = br_to_float(m_ant.group("desc"))
+
+    # 8) Insalubridade (procurar por qualquer variante válida)
+    # Percorrer linhas — pular explicitamente as que começam com 'DIF' (diferença
+    # de mês anterior, não é a insalubridade vigente).
+    for line in text.split("\n"):
+        upper = line.upper().strip()
+        if "INSALUB" not in upper:
+            continue
+        # Ignorar diferença retroativa
+        if "DIF" in upper[:15] or "DIFN" in upper[:15]:
+            continue
+        m_ins = RE_INSALUBRIDADE.search(line)
+        if m_ins:
+            try:
+                info.insalubridade_pct = int(m_ins.group("pct"))
+                break
+            except ValueError:
+                pass
 
     return info
 
