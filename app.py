@@ -26,9 +26,9 @@ from comparator import (
 )
 from excel_exporter import export_to_excel
 from insalubridade_updater import (
-    export_relatorio_atualizado,
-    preencher_insalubridade,
-    read_relatorio_simplificado,
+    export_ocorrencias_sedu,
+    filtrar_sedu,
+    processar_ocorrencias_sedu,
 )
 from spreadsheet_parser import (
     filter_faltas_injustificadas,
@@ -487,29 +487,55 @@ if modulo == "🚨 Conferência de Faltas":
 
 
 # ===========================================================================
-# MÓDULO 2: ATUALIZAÇÃO DE INSALUBRIDADE
+# MÓDULO 2: INSALUBRIDADE — PLANILHA SEDU
 # ===========================================================================
 elif modulo == "🧪 Atualizar Insalubridade":
 
+    MESES_PT = ["Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho",
+                "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"]
+
     with st.sidebar:
         st.markdown("### ⚙️ Configuração")
-        st.markdown("#### 1️⃣ Relatório Simplificado")
-        st.caption("Relatório com coluna `INSAL.` vazia que será preenchida.")
-        relatorio_file = st.file_uploader(
-            "Arraste o Relatório Simplificado (.xls/.xlsx)",
-            type=["xls", "xlsx"], key="upl_relatorio_simp",
+        st.markdown("#### 1️⃣ Planilha Geral de Ocorrências")
+        st.caption(
+            "A mesma planilha de ocorrências do sistema (usada no módulo 1). "
+            "O app filtra automaticamente apenas os postos que começam com **SEDU**."
+        )
+        oc_file_m2 = st.file_uploader(
+            "Planilha de ocorrências (.xls, .xlsx ou .csv)",
+            type=["xls", "xlsx", "csv"], key="upl_oc_m2",
         )
 
-        st.markdown("#### 2️⃣ Contracheques em PDF")
-        modo_upload_m2 = st.radio(
+        st.markdown("#### 2️⃣ Período")
+        filtrar_periodo_m2 = st.checkbox(
+            "Filtrar ocorrências pelo período (dia 21 ↔ dia 20)",
+            value=False, key="m2_filtro_periodo",
+            help="Se desmarcado, usa TODAS as ocorrências SEDU da planilha.",
+        )
+        if filtrar_periodo_m2:
+            mes_m2 = st.selectbox(
+                "Mês de referência", options=list(range(1, 13)), index=8,
+                format_func=lambda x: f"{x:02d} — {MESES_PT[x-1]}", key="m2_mes",
+            )
+            ano_m2 = st.number_input("Ano de referência", 2020, 2099, 2026, key="m2_ano")
+        else:
+            mes_m2 = 9
+            ano_m2 = 2026
+        competencia_m2_label = st.text_input(
+            "Rótulo da competência (só p/ nome do arquivo)",
+            value="", key="m2_label",
+            placeholder="ex.: 08-2026 — deixe vazio p/ automático",
+        )
+
+        st.markdown("#### 3️⃣ Contracheques em PDF")
+        st.caption("Envie **todos** os contracheques do mês — sem exceção.")
+        modo_m2 = st.radio(
             "Como deseja enviar?",
             options=["📦 ZIP com todos os PDFs", "📄 Vários PDFs individuais"],
             index=0, key="m2_modo",
         )
-        if modo_upload_m2.startswith("📦"):
-            zip_file_m2 = st.file_uploader(
-                "ZIP com contracheques", type=["zip"], key="upl_zip_m2",
-            )
+        if modo_m2.startswith("📦"):
+            zip_file_m2 = st.file_uploader("ZIP com contracheques", type=["zip"], key="upl_zip_m2")
             pdf_files_m2 = None
         else:
             zip_file_m2 = None
@@ -519,235 +545,252 @@ elif modulo == "🧪 Atualizar Insalubridade":
             )
 
         st.markdown("---")
-        processar_m2 = st.button(
-            "🧪 Atualizar Insalubridade", type="primary", use_container_width=True,
-        )
+        processar_m2 = st.button("🧪 Gerar Planilha SEDU", type="primary", use_container_width=True)
 
         with st.expander("ℹ️ Como funciona?"):
             st.markdown(
-                "1. Leio a planilha simplificada e identifico a coluna `INSAL.`.\n"
-                "2. Extraio de cada contracheque a linha `INSALUBRIDADE 20%` / `40%` "
-                "(também aceita variantes `INSALUB 20% DOENCA`, `LICNMATERN`, etc.).\n"
-                "3. Cruzo por **nome do colaborador** (a planilha não tem CPF): "
-                "match exato, ignorando maiúsculas e acentos.\n"
-                "4. Preencho a coluna `INSAL.` com `20%` ou `40%` em **todas as linhas** do colaborador.\n"
-                "5. Colaboradores **não encontrados** ficam com célula em branco + marca `⚠️ REVISAR`."
+                "1. Leio a planilha geral e filtro apenas postos **SEDU**.\n"
+                "2. Infiro o **município** a partir do nome do posto "
+                "(dicionário com os 78 municípios do ES + bairros conhecidos).\n"
+                "3. Extraio a **INSALUBRIDADE** (20%/40%) de cada contracheque e "
+                "cruzo por **CPF** (nome do arquivo) com fallback por nome.\n"
+                "4. Gero 4 abas: **Detalhada**, **Resumida** (períodos consolidados "
+                "numa célula, ex.: `01-15/10, 17-18/10, 20/10`), **A Revisar** e **Resumo**."
             )
 
     # --- Processamento ---
     if processar_m2:
-        if relatorio_file is None:
-            st.error("⛔ Envie o Relatório Simplificado.")
+        if oc_file_m2 is None:
+            st.error("⛔ Envie a planilha geral de ocorrências.")
             st.stop()
         if not zip_file_m2 and not pdf_files_m2:
             st.error("⛔ Envie o ZIP ou os PDFs dos contracheques.")
             st.stop()
 
-        # 1) Ler relatório
-        with st.status("📊 Lendo o Relatório Simplificado...", expanded=True) as status:
+        with st.status("📊 Lendo a planilha de ocorrências...", expanded=True) as status:
             try:
-                df_rel, titulo, meta = read_relatorio_simplificado(relatorio_file.getvalue())
-                st.write(f"✅ Título: **{titulo}**")
-                if "periodo" in meta:
-                    st.write(f"📅 {meta['periodo']}")
-                st.write(f"📋 **{len(df_rel)} linhas** • Colunas: `{', '.join(df_rel.columns)}`")
-                st.session_state["df_relatorio_simp"] = df_rel
-                st.session_state["meta_relatorio_simp"] = meta
-                st.session_state["titulo_relatorio_simp"] = titulo
-                status.update(label="✅ Relatório carregado", state="complete", expanded=False)
+                if oc_file_m2.name.lower().endswith("csv"):
+                    df_raw = read_spreadsheet(oc_file_m2.getvalue())
+                else:
+                    df_raw = read_spreadsheet(io.BytesIO(oc_file_m2.getvalue()))
+                df_norm_m2, col_map_m2 = normalize_dataframe(df_raw)
+                st.write(f"✅ Planilha carregada: **{len(df_raw)} linhas**")
+
+                if "posto" not in col_map_m2:
+                    status.update(label="❌ Coluna 'Posto de Trabalho' não encontrada", state="error")
+                    st.error(
+                        "A planilha precisa ter a coluna **Posto de Trabalho** "
+                        "(é dela que o app filtra SEDU e infere o município)."
+                    )
+                    st.stop()
+
+                if filtrar_periodo_m2:
+                    df_norm_m2 = filter_periodo(df_norm_m2, mes_m2, int(ano_m2))
+                    st.write(f"🗓️ Após filtro de período: **{len(df_norm_m2)} linhas**")
+
+                from insalubridade_updater import filtrar_sedu
+                df_sedu_prev = filtrar_sedu(df_norm_m2)
+                st.write(f"🎯 Ocorrências em postos **SEDU**: **{len(df_sedu_prev)}**")
+
+                st.session_state["df_norm_m2"] = df_norm_m2
+                status.update(label="✅ Planilha processada", state="complete", expanded=False)
             except Exception as exc:
-                status.update(label="❌ Erro ao ler relatório", state="error")
+                status.update(label="❌ Erro ao ler planilha", state="error")
                 st.exception(exc)
                 st.stop()
 
-        # 2) Processar PDFs
         progress = st.progress(0, text="Iniciando leitura dos contracheques...")
         status_text = st.empty()
 
-        def cb(done, total, fname):
-            pct = done / total if total > 0 else 0
-            progress.progress(pct, text=f"Lendo PDFs… {done}/{total} ({fname[:60]})")
+        def cb_m2(done, total, fname):
+            progress.progress(done / total if total else 0,
+                              text=f"Lendo PDFs… {done}/{total} ({fname[:60]})")
 
-        start_time = time.time()
+        t0 = time.time()
         if zip_file_m2 is not None:
-            contracheques = process_zip(zip_file_m2.getvalue(), progress_callback=cb)
+            contracheques_m2 = process_zip(zip_file_m2.getvalue(), progress_callback=cb_m2)
         else:
-            items = [(f.getvalue(), f.name) for f in pdf_files_m2]
-            contracheques = process_pdf_list(items, progress_callback=cb)
-        elapsed = time.time() - start_time
+            items_m2 = [(f.getvalue(), f.name) for f in pdf_files_m2]
+            contracheques_m2 = process_pdf_list(items_m2, progress_callback=cb_m2)
+        elapsed = time.time() - t0
 
         progress.empty()
-        n_ok = sum(1 for c in contracheques if c.parse_ok)
-        n_com_insal = sum(1 for c in contracheques if c.insalubridade_pct is not None)
+        n_com_insal = sum(1 for c in contracheques_m2 if c.insalubridade_pct is not None)
         status_text.success(
-            f"✅ **{len(contracheques)}** contracheques em **{elapsed:.1f}s** "
-            f"(✔️ {n_ok} OK • 🧪 {n_com_insal} com INSAL. detectada)"
+            f"✅ **{len(contracheques_m2)}** contracheques em **{elapsed:.1f}s** "
+            f"(🧪 {n_com_insal} com INSAL. detectada)"
         )
-        st.session_state["contracheques_m2"] = contracheques
+        st.session_state["contracheques_m2"] = contracheques_m2
 
-        # 3) Preencher
-        with st.spinner("🔍 Cruzando por nome e preenchendo INSAL..."):
-            df_out, resumo_insal = preencher_insalubridade(
-                st.session_state["df_relatorio_simp"], contracheques,
+        with st.spinner("🔍 Filtrando SEDU, inferindo municípios e preenchendo INSAL..."):
+            df_det, df_res, resumo_m2 = processar_ocorrencias_sedu(
+                st.session_state["df_norm_m2"], contracheques_m2,
             )
-        st.session_state["df_insal_out"] = df_out
-        st.session_state["resumo_insal"] = resumo_insal
+        st.session_state["df_det"] = df_det
+        st.session_state["df_res"] = df_res
+        st.session_state["resumo_m2"] = resumo_m2
+        if competencia_m2_label.strip():
+            st.session_state["competencia_m2"] = competencia_m2_label.strip().replace("-", "/")
+        elif filtrar_periodo_m2:
+            st.session_state["competencia_m2"] = f"{mes_m2:02d}/{ano_m2}"
+        else:
+            st.session_state["competencia_m2"] = ""
+        # defaults derivados do primeiro contracheque, se houver
+        if not st.session_state["competencia_m2"] and contracheques_m2:
+            c0 = contracheques_m2[0]
+            if c0.mes_ref and c0.ano_ref:
+                st.session_state["competencia_m2"] = f"{c0.mes_ref:02d}/{c0.ano_ref}"
 
     # --- Renderização ---
-    df_insal_out = st.session_state.get("df_insal_out")
-    resumo_insal = st.session_state.get("resumo_insal")
+    df_det = st.session_state.get("df_det")
+    df_res = st.session_state.get("df_res")
+    resumo_m2 = st.session_state.get("resumo_m2")
 
-    if df_insal_out is not None and resumo_insal is not None:
-        st.markdown("## 📊 Resumo da Atualização")
+    if df_det is not None and resumo_m2 is not None:
+        competencia_m2 = st.session_state.get("competencia_m2", "")
+
+        st.markdown("## 📊 Resumo do Processamento")
         c1, c2, c3, c4 = st.columns(4)
         with c1:
-            render_metric("Linhas na Planilha", resumo_insal["total_linhas"], "info")
+            render_metric("Ocorrências SEDU", resumo_m2["total_ocorrencias_sedu"], "info")
         with c2:
-            render_metric("✅ Preenchidas", resumo_insal["linhas_preenchidas"], "ok")
+            render_metric("Pessoas únicas", resumo_m2["pessoas_unicas"])
         with c3:
-            ncl = resumo_insal["colaboradores_nao_encontrados"]
-            cl = "warning" if ncl > 0 else "ok"
-            render_metric("⚠️ Colab. não encontrados", ncl, cl)
+            render_metric("✅ Com INSAL. preenchida", resumo_m2["pessoas_ok"], "ok")
         with c4:
-            render_metric("Contracheques c/ INSAL.", resumo_insal["contracheques_com_insal"], "info")
+            cl = "warning" if resumo_m2["pessoas_revisar"] > 0 else "ok"
+            render_metric("⚠️ Para revisar", resumo_m2["pessoas_revisar"], cl)
 
         c5, c6, c7, c8 = st.columns(4)
-        with c5: render_metric("Colab. na Planilha", resumo_insal["colaboradores_unicos_planilha"])
-        with c6: render_metric("Colab. Encontrados", resumo_insal["colaboradores_encontrados"], "ok")
+        with c5:
+            render_metric("Contracheques lidos", resumo_m2["contracheques_total"])
+        with c6:
+            render_metric("Com INSAL. detectada", resumo_m2["contracheques_com_insal"], "info")
         with c7:
-            pct = (resumo_insal["colaboradores_encontrados"] /
-                   max(resumo_insal["colaboradores_unicos_planilha"], 1) * 100)
-            render_metric("Taxa de Match", f"{pct:.1f}%", "ok" if pct > 80 else "warning")
+            cl7 = "warning" if resumo_m2["municipios_nao_identificados"] > 0 else "ok"
+            render_metric("Município não identificado", resumo_m2["municipios_nao_identificados"], cl7)
         with c8:
-            faltantes = resumo_insal["linhas_nao_encontradas"]
-            render_metric("Linhas p/ Revisar", faltantes, "warning" if faltantes > 0 else "ok")
+            render_metric("Municípios distintos", len(resumo_m2["municipios_distintos"]))
+
+        if resumo_m2["municipios_distintos"]:
+            st.caption("🗺️ Municípios encontrados: " + ", ".join(resumo_m2["municipios_distintos"]))
 
         st.divider()
 
-        tab_a, tab_b, tab_c, tab_d = st.tabs([
-            "🎯 Planilha Atualizada",
-            "⚠️ Não Encontrados",
-            "📈 Distribuição",
-            "📦 Exportar",
+        tab_a, tab_b, tab_c, tab_d, tab_e = st.tabs([
+            "📋 Detalhada", "🧾 Resumida", "⚠️ A Revisar", "📈 Distribuição", "📦 Exportar",
         ])
 
+        def _vis(df):
+            return df[[c for c in df.columns if not c.startswith("_")]]
+
         with tab_a:
-            st.markdown("### Planilha com a coluna INSAL. preenchida")
-            st.caption(
-                "Linhas em verde: colaborador **encontrado** no contracheque. "
-                "Linhas em amarelo: colaborador **não encontrado** — revise manualmente."
-            )
-            filtro_status = st.radio(
-                "Filtrar:",
-                options=["Tudo", "Apenas OK", "Apenas NÃO ENCONTRADO"],
-                horizontal=True, key="filtro_insal",
-            )
-            busca_i = st.text_input("🔎 Buscar por nome", key="busca_insal")
-
-            df_show_i = df_insal_out.copy()
-            if filtro_status == "Apenas OK":
-                df_show_i = df_show_i[df_show_i["_status_insal"] == "OK"]
-            elif filtro_status == "Apenas NÃO ENCONTRADO":
-                df_show_i = df_show_i[df_show_i["_status_insal"] == "NÃO ENCONTRADO"]
-            if busca_i:
-                col_nome = resumo_insal["col_nome"]
-                mask = df_show_i[col_nome].astype(str).str.contains(busca_i, case=False, na=False)
-                df_show_i = df_show_i[mask]
-
-            display_cols = [c for c in df_show_i.columns if c != "_status_insal"] + ["_status_insal"]
-            st.dataframe(
-                df_show_i[display_cols], use_container_width=True,
-                hide_index=True, height=500,
-                column_config={
-                    "_status_insal": st.column_config.TextColumn("Status", width="small"),
-                    resumo_insal["col_insal"]: st.column_config.TextColumn("INSAL.", width="small"),
-                },
-            )
+            st.markdown("### Aba Detalhada — uma linha por ocorrência")
+            busca_a = st.text_input("🔎 Buscar por nome ou CPF", key="busca_det")
+            df_show = _vis(df_det)
+            if busca_a:
+                mask = (
+                    df_show["NOME DO AUSENTE"].astype(str).str.contains(busca_a, case=False, na=False) |
+                    df_show["CPF"].astype(str).str.contains(busca_a, case=False, na=False)
+                )
+                df_show = df_show[mask]
+            st.dataframe(df_show, use_container_width=True, hide_index=True, height=480)
 
         with tab_b:
-            st.markdown("### ⚠️ Colaboradores sem contracheque correspondente")
-            nomes_nao = resumo_insal.get("nomes_nao_encontrados", [])
-            if not nomes_nao:
-                st.success("🎉 Todos os colaboradores foram encontrados!")
-            else:
-                st.warning(f"**{len(nomes_nao)}** colaboradores precisam ser revisados manualmente:")
-                df_nao = pd.DataFrame({"Nome do Ausente (revisar)": nomes_nao})
-                st.dataframe(df_nao, use_container_width=True, hide_index=True, height=400)
+            st.markdown("### Aba Resumida — uma linha por pessoa")
+            st.caption("Períodos consolidados numa única célula (ex.: `01-15/10, 17-18/10, 20/10`).")
+            busca_b = st.text_input("🔎 Buscar por nome ou CPF", key="busca_res")
+            df_show_b = _vis(df_res)
+            if busca_b:
+                mask = (
+                    df_show_b["NOME DO AUSENTE"].astype(str).str.contains(busca_b, case=False, na=False) |
+                    df_show_b["CPF"].astype(str).str.contains(busca_b, case=False, na=False)
+                )
+                df_show_b = df_show_b[mask]
+            st.dataframe(df_show_b, use_container_width=True, hide_index=True, height=480)
 
         with tab_c:
-            st.markdown("### Distribuição de Insalubridade nos Contracheques")
-            contracheques_m2 = st.session_state.get("contracheques_m2", [])
-            valores_pct = [c.insalubridade_pct for c in contracheques_m2 if c.insalubridade_pct is not None]
-            if valores_pct:
-                df_pct = pd.DataFrame({"INSAL.": [f"{v}%" for v in valores_pct]})
-                dist = df_pct["INSAL."].value_counts().reset_index()
-                dist.columns = ["Percentual", "Quantidade"]
-                fig = px.pie(
-                    dist, names="Percentual", values="Quantidade",
-                    color_discrete_sequence=["#FF6B1A", "#0E2A47", "#F9A825", "#2E7D32"],
-                    hole=0.4,
-                )
-                fig.update_traces(textposition="inside", textinfo="percent+label+value")
-                fig.update_layout(height=420)
-                st.plotly_chart(fig, use_container_width=True)
-
-            # Contracheques sem INSAL
-            sem_insal = sum(1 for c in contracheques_m2 if c.insalubridade_pct is None)
-            if sem_insal > 0:
-                st.info(f"ℹ️ **{sem_insal}** contracheques não têm linha de INSALUBRIDADE (colaboradores sem esse adicional).")
+            st.markdown("### ⚠️ Pessoas para revisão manual")
+            df_rev = df_res[df_res["STATUS"] != "OK"] if not df_res.empty else df_res
+            if df_rev.empty:
+                st.success("🎉 Todas as pessoas tiveram contracheque correspondente!")
+            else:
+                st.warning(f"**{len(df_rev)}** pessoas sem contracheque correspondente (ou sem linha de insalubridade):")
+                st.dataframe(_vis(df_rev), use_container_width=True, hide_index=True, height=420)
 
         with tab_d:
-            st.markdown("### 📦 Baixar Planilha Atualizada")
-            xlsx_bytes = export_relatorio_atualizado(
-                df_insal_out,
-                st.session_state.get("meta_relatorio_simp", {}),
-                resumo_insal,
-            )
-            titulo = st.session_state.get("titulo_relatorio_simp", "Relatorio_Simplificado")
-            # Nome bonitinho
-            fname_out = "Relatorio_Simplificado_INSAL_" + datetime.utcnow().strftime("%Y%m%d_%H%M%S") + ".xlsx"
+            st.markdown("### Distribuição")
+            contracheques_m2 = st.session_state.get("contracheques_m2", [])
+            valores_pct = [c.insalubridade_pct for c in contracheques_m2 if c.insalubridade_pct is not None]
+            col_g1, col_g2 = st.columns(2)
+            with col_g1:
+                if valores_pct:
+                    dist = pd.DataFrame({"p": [f"{v}%" for v in valores_pct]})["p"].value_counts().reset_index()
+                    dist.columns = ["Percentual", "Quantidade"]
+                    fig = px.pie(dist, names="Percentual", values="Quantidade",
+                                 color_discrete_sequence=["#FF6B1A", "#0E2A47", "#F9A825", "#2E7D32"],
+                                 hole=0.4, title="Insalubridade nos contracheques")
+                    fig.update_traces(textposition="inside", textinfo="percent+label")
+                    st.plotly_chart(fig, use_container_width=True)
+            with col_g2:
+                if not df_res.empty:
+                    mun_count = df_res["MUNICÍPIO"].value_counts().reset_index()
+                    mun_count.columns = ["Município", "Pessoas"]
+                    fig2 = px.bar(mun_count.head(15), x="Pessoas", y="Município",
+                                  orientation="h", color="Pessoas",
+                                  color_continuous_scale=["#BFD7EA", "#0E2A47"],
+                                  title="Top municípios (pessoas com ocorrência)")
+                    fig2.update_layout(yaxis={"categoryorder": "total ascending"}, height=450)
+                    st.plotly_chart(fig2, use_container_width=True)
+
+        with tab_e:
+            st.markdown("### 📦 Baixar Planilha SEDU com INSAL.")
+            xlsx_bytes = export_ocorrencias_sedu(df_det, df_res, resumo_m2, competencia=competencia_m2)
+            fname_out = f"Faltas_Coberturas_SEDU_INSAL_{competencia_m2.replace('/', '-')}.xlsx"
             st.download_button(
-                "⬇️ Baixar Relatório com INSAL. preenchida (XLSX)",
+                "⬇️ Baixar Planilha SEDU (XLSX)",
                 data=xlsx_bytes, file_name=fname_out,
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True, type="primary",
             )
             st.caption(
-                "O arquivo contém 3 abas: **Relatório Atualizado** (layout original + INSAL. preenchida "
-                "com destaque colorido), **Não Encontrados** (lista para revisão) e **Resumo**."
+                "O arquivo contém 4 abas: **Detalhada** (Município, Nome, CPF, Posto, "
+                "Data Inicial, Data Final, Dias Corridos, INSAL., Status), "
+                "**Resumida** (uma linha por pessoa, períodos consolidados), "
+                "**A Revisar** e **Resumo**."
             )
     else:
         st.info(
-            "👈 **Comece pela barra lateral:** envie o Relatório Simplificado (.xls) "
-            "e o ZIP com os contracheques. Depois clique em **Atualizar Insalubridade**."
+            "👈 **Comece pela barra lateral:** envie a planilha geral de ocorrências "
+            "e o ZIP com **todos** os contracheques do mês. "
+            "Depois clique em **Gerar Planilha SEDU**."
         )
-
         col_a, col_b, col_c = st.columns(3)
         with col_a:
             st.markdown(
                 """
-                #### 📊 Relatório Simplificado
-                • Formato: `.xls` ou `.xlsx`  
-                • Coluna `INSAL.` deve existir (mesmo vazia)  
-                • Layout preservado no arquivo final
+                #### 📊 Entrada
+                • Planilha geral de ocorrências  
+                • Apenas postos **SEDU** são tratados  
+                • Contracheques: **todos**, sem exceção
                 """
             )
         with col_b:
             st.markdown(
                 """
-                #### 📄 Contracheques
-                • Aceita **ZIP** ou múltiplos **PDFs**  
-                • Extrai automaticamente `INSALUBRIDADE 20%`/`40%`  
-                • Inclui variantes (DOENCA, LICNMATERN, etc.)
+                #### 🧠 Processamento
+                • Município inferido do posto de trabalho  
+                • INSAL. cruzada por **CPF** (fallback: nome)  
+                • Quem não tem contracheque → ⚠️ revisão
                 """
             )
         with col_c:
             st.markdown(
                 """
-                #### 🎯 Resultado
-                • Excel com **mesmo layout** + coluna preenchida  
-                • Linhas coloridas por status (OK/Revisar)  
-                • Aba separada com colaboradores a revisar
+                #### 📈 Saída
+                • **Detalhada**: período + dias corridos  
+                • **Resumida**: 1 linha/pessoa, períodos em 1 célula  
+                • **A Revisar**: pendências destacadas
                 """
             )
 
@@ -758,6 +801,6 @@ elif modulo == "🧪 Atualizar Insalubridade":
 st.markdown("---")
 st.caption(
     "🟠 **LIDER LIMPE — Suite de Conferência** • "
-    "Módulos: Faltas Injustificadas • Atualização de Insalubridade • "
+    "Módulos: Faltas Injustificadas • Insalubridade SEDU • "
     f"Sessão em {datetime.utcnow().strftime('%d/%m/%Y %H:%M')} UTC"
 )

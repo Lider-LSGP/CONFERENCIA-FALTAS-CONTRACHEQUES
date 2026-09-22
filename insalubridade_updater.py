@@ -1,13 +1,28 @@
 """
-Módulo que atualiza a planilha "Relatório Simplificado de Faltas e Coberturas"
-preenchendo a coluna INSAL. a partir dos contracheques.
+Módulo 2 (v3) — Planilha SEDU de Insalubridade
+===============================================
 
-Particularidades da planilha:
-  • Formato .xls (BIFF) — cabeçalho REAL fica na linha 1 (0-indexed), não na 0.
-  • Colunas: NOME DO AUSENTE | INSAL. | TIPO OCORRÊNCIA | COBERTURA | ESCALA | POSTO DE TRABALHO | DATA
-  • Coluna INSAL. vem VAZIA — é ela que preenchemos.
-  • Não há CPF — o join é por NOME normalizado (case-insensitive, sem acento).
-  • Match EXATO (por decisão do usuário) + destaque visual para os não encontrados.
+Entrada:
+  • Planilha GERAL de ocorrências da empresa (mesmo layout da planilha usada
+    no módulo 1 — Id, Colaborador, CPF, Tipo Ocorrência, Posto de Trabalho,
+    Data Ocorrência, Data Fim, ...).
+  • ZIP (ou PDFs soltos) com TODOS os contracheques do mês.
+
+Processamento:
+  • Filtra apenas ocorrências cujo Posto de Trabalho comece com "SEDU".
+  • Infere o MUNICÍPIO a partir do nome do posto (dicionário completo dos
+    78 municípios do Espírito Santo + bairros/distritos conhecidos).
+  • Puxa a INSALUBRIDADE (20% / 40%) de cada contracheque — sem exceção —
+    e cruza por CPF (fonte: nome do arquivo do PDF) com fallback por nome.
+  • Quem não tiver contracheque fica marcado como "⚠️ REVISAR".
+
+Saída (Excel com 4 abas):
+  1. Detalhada — uma linha por ocorrência: Município, Nome, CPF, Posto,
+     Data Inicial, Data Final, Dias Corridos, INSAL., Status.
+  2. Resumida — uma linha por pessoa, com os períodos consolidados numa
+     única célula (ex.: "01-15/10, 17-18/10, 20/10, 22/10").
+  3. A Revisar — pessoas sem contracheque correspondente.
+  4. Resumo — estatísticas do processamento.
 """
 from __future__ import annotations
 
@@ -17,388 +32,419 @@ import unicodedata
 from typing import Optional
 
 import pandas as pd
-import xlsxwriter
 
 
 # ---------------------------------------------------------------------------
-# Normalização de nomes (para join)
+# Normalização de texto
 # ---------------------------------------------------------------------------
-def normalize_name(name: Optional[str]) -> str:
-    """
-    Normaliza um nome para comparação exata:
-      • Uppercase
-      • Sem acentos
-      • Sem espaços múltiplos
-      • Sem espaços nas bordas
-    """
-    if not name or (isinstance(name, float) and pd.isna(name)):
+def normalize_text(s: Optional[str]) -> str:
+    """Upper, sem acento, sem espaços duplicados."""
+    if s is None or (isinstance(s, float) and pd.isna(s)):
         return ""
-    s = str(name).strip().upper()
-    # Remover acentos
+    s = str(s).strip().upper()
     s = unicodedata.normalize("NFKD", s)
     s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    # Colapsar espaços
-    s = re.sub(r"\s+", " ", s)
-    return s
+    return re.sub(r"\s+", " ", s).strip()
+
+
+normalize_name = normalize_text  # alias (compat)
 
 
 # ---------------------------------------------------------------------------
-# Leitura da planilha simplificada (formato peculiar)
+# Municípios do Espírito Santo + bairros/distritos conhecidos
+# (chaves já normalizadas: MAIÚSCULO, sem acento)
 # ---------------------------------------------------------------------------
-def read_relatorio_simplificado(file_bytes: bytes) -> tuple[pd.DataFrame, str, dict]:
+_MUNICIPIOS_ES = [
+    "VITORIA", "VILA VELHA", "SERRA", "CARIACICA", "VIANA", "GUARAPARI",
+    "CACHOEIRO DE ITAPEMIRIM", "LINHARES", "SAO MATEUS", "COLATINA",
+    "ARACRUZ", "NOVA VENECIA", "BARRA DE SAO FRANCISCO", "SANTA MARIA DE JETIBA",
+    "CONCEICAO DA BARRA", "SAO GABRIEL DA PALHA", "VENDA NOVA DO IMIGRANTE",
+    "JAGUARE", "MONTANHA", "MIMOSO DO SUL", "DOMINGOS MARTINS",
+    "AFONSO CLAUDIO", "ANCHIETA", "PIUMA", "ITAPEMIRIM", "MARATAIZES",
+    "CASTELO", "ALEGRE", "ALFREDO CHAVES", "ALTO RIO NOVO", "APIACA",
+    "ATILIO VIVACQUA", "BAIXO GUANDU", "BOA ESPERANCA", "BOM JESUS DO NORTE",
+    "BREJETUBA", "CONCEICAO DO CASTELO", "DIVINO DE SAO LOURENCO",
+    "DORES DO RIO PRETO", "ECOPORANGA", "FUNDAO", "GOVERNADOR LINDENBERG",
+    "GUACUI", "IBATIBA", "IBIRACU", "IBITIRAMA", "ICONHA", "IRUPI",
+    "ITAGUACU", "ITARANA", "IUNA", "JERONIMO MONTEIRO", "JOAO NEIVA",
+    "LARANJA DA TERRA", "MANTENOPOLIS", "MARECHAL FLORIANO", "MARILANDIA",
+    "MUCURICI", "MUNIZ FREIRE", "MUQUI", "PANCAS", "PEDRO CANARIO",
+    "PINHEIROS", "PONTO BELO", "PRESIDENTE KENNEDY", "RIO BANANAL",
+    "RIO NOVO DO SUL", "SANTA LEOPOLDINA", "SANTA TERESA",
+    "SAO DOMINGOS DO NORTE", "SAO JOSE DO CALCADO", "SAO ROQUE DO CANAA",
+    "SOORETAMA", "VARGEM ALTA", "VILA PAVAO", "VILA VALERIO",
+    "AGUA DOCE DO NORTE", "AGUIA BRANCA",
+]
+
+# Bairros / distritos / pontos de referência → município
+_BAIRROS_PARA_MUNICIPIO = {
+    # Serra
+    "CARAPINA": "SERRA", "LARANJEIRAS": "SERRA", "JACARAIPE": "SERRA",
+    "NOVA ALMEIDA": "SERRA", "CIVIT": "SERRA", "MANGUINHOS": "SERRA",
+    "JARDIM LIMOEIRO": "SERRA", "SERRA DOURADA": "SERRA",
+    # Cariacica
+    "FLEXAL": "CARIACICA", "CAMPO GRANDE": "CARIACICA", "ITACIBA": "CARIACICA",
+    "PORTO DE SANTANA": "CARIACICA", "JARDIM AMERICA": "CARIACICA",
+    "NOVA CARIACICA": "CARIACICA", "VILA MERLO": "CARIACICA",
+    "SAO CONRADO": "CARIACICA", "NOVO HORIZONTE": "CARIACICA",
+    # Vitória
+    "CAMBURI": "VITORIA", "JARDIM CAMBURI": "VITORIA", "GOIABEIRAS": "VITORIA",
+    "PRAIA DO CANTO": "VITORIA", "ILHA DO BOI": "VITORIA", "MARUÍPE": "VITORIA",
+    "MARUIPE": "VITORIA", "BENTO FERREIRA": "VITORIA", "SANTA MARTHA": "VITORIA",
+    # Vila Velha
+    "PRAIA DA COSTA": "VILA VELHA", "ITAPARICA": "VILA VELHA",
+    "ITAPUA": "VILA VELHA", "GLORIA": "VILA VELHA",
+    "COQUEIRAL DE ITAPARICA": "VILA VELHA", "JOCKEY DE ITAPARICA": "VILA VELHA",
+    "SOTECO": "VILA VELHA", "COBRILANDIA": "VILA VELHA", "BARRA DO JUCU": "VILA VELHA",
+    "DIVINO ESPIRITO SANTO": "VILA VELHA", "ALEIXO": "VILA VELHA",
+    # Viana
+    "MARCILIO DE NORONHA": "VIANA", "VILA BETHANIA": "VIANA",
+    # Guarapari
+    "MEAIPE": "GUARAPARI", "SETEIBA": "GUARAPARI", "MUQUICABA": "GUARAPARI",
+    # Cachoeiro
+    "FERNANDES FIGUEIREDO": "CACHOEIRO DE ITAPEMIRIM",
+    "ILHA DA LUZ": "CACHOEIRO DE ITAPEMIRIM",
+    # Linhares
+    "REGENCIA": "LINHARES", "PONTAL DO IPIRANGA": "LINHARES",
+    # Aliases vindos da planilha de postos SEDU (nomes próprios de escolas/regiões)
+    "VILA DO CEDRO": "LINHARES",
+    "GOIABEIRAS": "VITORIA",
+    "GRANDE VITORIA": "VITORIA",   # fallback região metropolitana
+    "METROPOLITANA": "VITORIA",    # fallback região metropolitana
+}
+
+# Construir mapa unificado alias→município canônico (município mapeia pra si mesmo)
+_ALIAS_MAP: dict[str, str] = {m: m for m in _MUNICIPIOS_ES}
+_ALIAS_MAP.update(_BAIRROS_PARA_MUNICIPIO)
+
+# Regex pré-compilados, alias mais longo primeiro (evita "SERRA" casar antes de "SERRA DOURADA")
+_ALIAS_REGEXES = sorted(
+    (
+        (re.compile(rf"\b{re.escape(alias)}\b"), canon)
+        for alias, canon in _ALIAS_MAP.items()
+    ),
+    key=lambda t: -len(t[1]),
+)
+
+
+def inferir_municipio(posto: Optional[str]) -> tuple[str, bool]:
     """
-    Lê a planilha "Relatório Simplificado de Faltas e Coberturas".
+    Infere o município a partir do nome do posto de trabalho.
 
     Returns:
-        (df, titulo, meta): DataFrame com as colunas nomeadas corretamente,
-        título original (linha 0) e dict com meta-info extra (período, etc.).
+        (municipio, encontrado): município formatado (Title Case) e flag.
+        Se não encontrar, retorna ("⚠️ REVISAR", False).
     """
-    # Tentar engines em cascata
-    last_err = None
-    for engine in ("xlrd", "openpyxl", "calamine"):
-        try:
-            # Ler SEM header — pegamos tudo raw pra achar a linha do cabeçalho
-            df_raw = pd.read_excel(
-                io.BytesIO(file_bytes),
-                engine=engine,
-                header=None,
+    norm = normalize_text(posto)
+    if not norm:
+        return "⚠️ REVISAR", False
+    for rx, canon in _ALIAS_REGEXES:
+        if rx.search(norm):
+            # Title Case preservando "de/do/da" minúsculos
+            pretty = " ".join(
+                w if w.lower() in ("de", "do", "da", "dos", "das") else w.capitalize()
+                for w in canon.split()
             )
-            break
-        except Exception as e:
-            last_err = e
-            df_raw = None
-
-    if df_raw is None:
-        raise RuntimeError(f"Não foi possível ler a planilha simplificada. Erro: {last_err}")
-
-    # Título (linha 0, coluna 0) — conversão defensiva
-    def _safe_str(v):
-        if v is None:
-            return ""
-        if isinstance(v, float) and pd.isna(v):
-            return ""
-        return str(v).strip()
-
-    titulo = _safe_str(df_raw.iloc[0, 0]) if df_raw.shape[0] > 0 else ""
-
-    # Metadados extras (ex.: "Período: 01/06/2026 até 30/06/2026")
-    meta = {"titulo": titulo}
-    for i in range(min(5, len(df_raw))):
-        cell = _safe_str(df_raw.iloc[i, 0])
-        if "Período" in cell or "PERÍODO" in cell.upper() or "PERIODO" in cell.upper():
-            meta["periodo"] = cell
-            break
-
-    # Localizar a linha do cabeçalho de verdade (contém "NOME DO AUSENTE")
-    # Conversão defensiva: forçar cada célula a virar string, mesmo quando
-    # é NaN/None/número (varia entre engines xlrd/openpyxl/calamine).
-    header_row_idx = None
-    for i in range(min(10, len(df_raw))):
-        row_vals = [
-            ("" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v)).upper()
-            for v in df_raw.iloc[i].tolist()
-        ]
-        if any("NOME DO AUSENTE" in v for v in row_vals):
-            header_row_idx = i
-            break
-    if header_row_idx is None:
-        # fallback: procurar por outras palavras-chave do layout
-        for i in range(min(15, len(df_raw))):
-            row_vals = [
-                ("" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v)).upper()
-                for v in df_raw.iloc[i].tolist()
-            ]
-            if any("INSAL" in v for v in row_vals) and any(
-                ("OCORR" in v) or ("COBERTURA" in v) or ("POSTO" in v) for v in row_vals
-            ):
-                header_row_idx = i
-                break
-    if header_row_idx is None:
-        # último recurso: linha 1
-        header_row_idx = 1
-
-    # Construir df com colunas nomeadas a partir da linha do cabeçalho
-    header = [str(c).strip() if pd.notna(c) else f"col_{j}" for j, c in enumerate(df_raw.iloc[header_row_idx])]
-    df = df_raw.iloc[header_row_idx + 1:].copy()
-    df.columns = header
-    df.reset_index(drop=True, inplace=True)
-
-    # Remover linhas totalmente vazias
-    df = df.dropna(how="all").reset_index(drop=True)
-
-    # Guardar índice da linha do cabeçalho (útil na hora de reescrever)
-    meta["header_row_idx"] = header_row_idx
-    meta["title_row_idx"] = 0
-
-    return df, titulo, meta
+            # Primeira palavra sempre capitalizada
+            parts = pretty.split(" ")
+            parts[0] = parts[0].capitalize()
+            return " ".join(parts), True
+    return "⚠️ REVISAR", False
 
 
 # ---------------------------------------------------------------------------
-# Preenchimento da coluna INSAL.
+# Consolidação de períodos: "01-15/10, 17-18/10, 20/10"
 # ---------------------------------------------------------------------------
-def preencher_insalubridade(
-    df: pd.DataFrame,
-    contracheques: list,
-) -> tuple[pd.DataFrame, dict]:
+def consolidar_periodos(datas: list[pd.Timestamp]) -> str:
     """
-    Preenche a coluna INSAL. do DataFrame usando os contracheques.
+    Consolida uma lista de datas em texto compacto.
+    Dias consecutivos viram faixa; isolados ficam soltos.
+    Faixas que cruzam meses são formatadas como "dd/mm-dd/mm".
+    """
+    clean = sorted({pd.Timestamp(d).normalize() for d in datas if pd.notna(d)})
+    if not clean:
+        return ""
 
-    Regras (definidas pelo usuário):
-      • Repetir o mesmo % em TODAS as linhas do mesmo colaborador.
-      • Considerar qualquer INSALUBRIDADE do contracheque (inclui DOENCA/ACID).
-      • Não encontrado → INSAL. fica vazio, mas adicionamos coluna auxiliar
-        `_status_insal` = 'NÃO ENCONTRADO' para destaque no Excel.
-      • Match por nome EXATO (case-insensitive, sem acentos).
+    grupos: list[list[pd.Timestamp]] = [[clean[0]]]
+    for d in clean[1:]:
+        if (d - grupos[-1][-1]).days == 1:
+            grupos[-1].append(d)
+        else:
+            grupos.append([d])
+
+    partes = []
+    for g in grupos:
+        ini, fim = g[0], g[-1]
+        if ini == fim:
+            partes.append(f"{ini.day:02d}/{ini.month:02d}")
+        elif ini.month == fim.month and ini.year == fim.year:
+            partes.append(f"{ini.day:02d}-{fim.day:02d}/{ini.month:02d}")
+        else:
+            partes.append(f"{ini.strftime('%d/%m')}-{fim.strftime('%d/%m')}")
+    return ", ".join(partes)
+
+
+# ---------------------------------------------------------------------------
+# Processamento principal
+# ---------------------------------------------------------------------------
+def filtrar_sedu(df_norm: pd.DataFrame) -> pd.DataFrame:
+    """Mantém apenas ocorrências cujo posto comece com 'SEDU'."""
+    if "posto" not in df_norm.columns:
+        raise ValueError(
+            "Coluna 'Posto de Trabalho' não encontrada na planilha. "
+            "Verifique se enviou a planilha GERAL de ocorrências (a mesma do módulo 1)."
+        )
+    mask = df_norm["posto"].astype(str).apply(normalize_text).str.startswith("SEDU")
+    return df_norm[mask].copy()
+
+
+def processar_ocorrencias_sedu(
+    df_norm: pd.DataFrame,
+    contracheques: list,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """
+    Gera as tabelas Detalhada e Resumida de ocorrências SEDU com INSAL.
+
+    Args:
+        df_norm: planilha geral JÁ normalizada (spreadsheet_parser.normalize_dataframe).
+        contracheques: lista de ContrachequeInfo (TODOS são usados, sem exceção).
 
     Returns:
-        (df_atualizado, resumo)
+        (df_detalhada, df_resumida, resumo)
     """
-    df = df.copy()
+    df_sedu = filtrar_sedu(df_norm)
 
-    # Identificar as colunas relevantes de forma robusta
-    col_nome = None
-    col_insal = None
-    for c in df.columns:
-        cu = str(c).strip().upper()
-        if col_nome is None and ("NOME DO AUSENTE" in cu or cu == "NOME"):
-            col_nome = c
-        if col_insal is None and (cu == "INSAL." or cu == "INSAL" or "INSAL" in cu[:6]):
-            col_insal = c
-
-    if col_nome is None:
-        raise ValueError("Coluna 'NOME DO AUSENTE' não localizada na planilha.")
-    if col_insal is None:
-        # Se não existir, criar depois da coluna de nome
-        idx_nome = df.columns.get_loc(col_nome)
-        df.insert(idx_nome + 1, "INSAL.", None)
-        col_insal = "INSAL."
-
-    # 1) Indexar contracheques por nome normalizado
-    ch_by_name: dict[str, int] = {}
-    ch_conflicts: dict[str, list] = {}
+    # Indexar contracheques: por CPF (principal) e por nome (fallback)
+    ch_by_cpf: dict[str, object] = {}
+    ch_by_name: dict[str, object] = {}
     for ch in contracheques:
-        if ch.nome and ch.insalubridade_pct is not None:
-            key = normalize_name(ch.nome)
-            if key in ch_by_name and ch_by_name[key] != ch.insalubridade_pct:
-                ch_conflicts.setdefault(key, [ch_by_name[key]]).append(ch.insalubridade_pct)
-            ch_by_name[key] = ch.insalubridade_pct
+        if ch.cpf_digits:
+            ch_by_cpf[ch.cpf_digits] = ch
+        if ch.nome:
+            ch_by_name[normalize_text(ch.nome)] = ch
 
-    # 2) Percorrer linhas da planilha e preencher
-    status_col = "_status_insal"
-    df[status_col] = ""
+    # ---- Aba Detalhada ----
+    linhas = []
+    for _, row in df_sedu.iterrows():
+        posto = str(row.get("posto", "") or "").strip()
+        municipio, _mun_ok = inferir_municipio(posto)
 
-    total = len(df)
-    encontrados = 0
-    nao_encontrados = 0
-    linhas_preenchidas = 0
+        nome = str(row.get("colaborador", "") or "").strip()
+        cpf_fmt = row.get("cpf_fmt") or ""
+        cpf_dig = row.get("cpf_digits") or ""
 
-    nomes_nao_encontrados = set()
+        # Datas
+        dt_ini = row.get("data_ocorrencia")
+        dt_fim = row.get("data_fim")
+        if pd.isna(dt_ini):
+            dt_ini = dt_fim
+        if pd.isna(dt_fim):
+            dt_fim = dt_ini
+        dias = int((dt_fim - dt_ini).days) + 1 if pd.notna(dt_ini) and pd.notna(dt_fim) else None
 
-    for i in range(total):
-        nome = df.at[i, col_nome]
-        if not nome or (isinstance(nome, float) and pd.isna(nome)):
-            continue
-        key = normalize_name(nome)
-        if not key:
-            continue
-        pct = ch_by_name.get(key)
-        if pct is not None:
-            df.at[i, col_insal] = f"{pct}%"
-            df.at[i, status_col] = "OK"
-            linhas_preenchidas += 1
+        # INSAL via CPF, fallback nome
+        ch = ch_by_cpf.get(cpf_dig) if cpf_dig else None
+        if ch is None:
+            ch = ch_by_name.get(normalize_text(nome))
+
+        if ch is not None and ch.insalubridade_pct is not None:
+            insal = f"{ch.insalubridade_pct}%"
+            status = "OK"
+        elif ch is not None:
+            insal = "—"
+            status = "⚠️ REVISAR"  # tem contracheque mas sem linha de insalubridade
         else:
-            df.at[i, col_insal] = None
-            df.at[i, status_col] = "NÃO ENCONTRADO"
-            nomes_nao_encontrados.add(str(nome).strip())
+            insal = "—"
+            status = "⚠️ REVISAR"  # sem contracheque
 
-    # Contagem de colaboradores únicos
-    nomes_planilha = set()
-    for n in df[col_nome].dropna():
-        k = normalize_name(n)
-        if k:
-            nomes_planilha.add(k)
-    encontrados = sum(1 for k in nomes_planilha if k in ch_by_name)
-    nao_encontrados = len(nomes_planilha) - encontrados
+        linhas.append({
+            "MUNICÍPIO": municipio,
+            "NOME DO AUSENTE": nome,
+            "CPF": cpf_fmt,
+            "POSTO DE TRABALHO": posto,
+            "DATA INICIAL": dt_ini.strftime("%d/%m/%Y") if pd.notna(dt_ini) else "",
+            "DATA FINAL": dt_fim.strftime("%d/%m/%Y") if pd.notna(dt_fim) else "",
+            "DIAS CORRIDOS": dias,
+            "INSAL.": insal,
+            "STATUS": status,
+            "_dt_ini": dt_ini,
+            "_dt_fim": dt_fim,
+            "_mun_ok": _mun_ok,
+        })
 
+    df_det = pd.DataFrame(linhas)
+    if not df_det.empty:
+        df_det = df_det.sort_values(
+            ["MUNICÍPIO", "NOME DO AUSENTE", "_dt_ini"]
+        ).reset_index(drop=True)
+
+    # ---- Aba Resumida (uma linha por pessoa) ----
+    linhas_res = []
+    if not df_det.empty:
+        for (nome, cpf), g in df_det.groupby(["NOME DO AUSENTE", "CPF"], dropna=False):
+            # Todas as datas individuais (expandir faixas em dias para consolidar)
+            datas: list[pd.Timestamp] = []
+            for _, r in g.iterrows():
+                if pd.notna(r["_dt_ini"]) and pd.notna(r["_dt_fim"]):
+                    datas.extend(list(pd.date_range(r["_dt_ini"], r["_dt_fim"])))
+            periodos = consolidar_periodos(datas)
+            total_dias = len(set(datas))
+
+            status = "OK" if (g["STATUS"] == "OK").all() else "⚠️ REVISAR"
+            insal_vals = g.loc[g["INSAL."] != "—", "INSAL."].unique()
+            insal = insal_vals[0] if len(insal_vals) > 0 else "—"
+
+            linhas_res.append({
+                "MUNICÍPIO": g["MUNICÍPIO"].iloc[0],
+                "NOME DO AUSENTE": nome,
+                "CPF": cpf,
+                "POSTO DE TRABALHO": g["POSTO DE TRABALHO"].iloc[0],
+                "INSAL.": insal,
+                "PERÍODOS": periodos,
+                "TOTAL DE DIAS": total_dias,
+                "STATUS": status,
+                "_mun_ok": bool(g["_mun_ok"].iloc[0]),
+            })
+    df_res = pd.DataFrame(linhas_res)
+    if not df_res.empty:
+        df_res = df_res.sort_values(["MUNICÍPIO", "NOME DO AUSENTE"]).reset_index(drop=True)
+
+    # ---- Resumo ----
     resumo = {
-        "total_linhas": total,
-        "linhas_preenchidas": linhas_preenchidas,
-        "linhas_nao_encontradas": total - linhas_preenchidas,
-        "colaboradores_unicos_planilha": len(nomes_planilha),
-        "colaboradores_encontrados": encontrados,
-        "colaboradores_nao_encontrados": nao_encontrados,
-        "contracheques_com_insal": len(ch_by_name),
-        "nomes_nao_encontrados": sorted(nomes_nao_encontrados),
-        "conflitos_insal": ch_conflicts,
-        "col_nome": col_nome,
-        "col_insal": col_insal,
+        "total_ocorrencias_sedu": int(len(df_det)),
+        "pessoas_unicas": int(df_res.shape[0]) if not df_res.empty else 0,
+        "contracheques_total": len(contracheques),
+        "contracheques_com_insal": sum(1 for c in contracheques if c.insalubridade_pct is not None),
+        "pessoas_ok": int((df_res["STATUS"] == "OK").sum()) if not df_res.empty else 0,
+        "pessoas_revisar": int((df_res["STATUS"] == "⚠️ REVISAR").sum()) if not df_res.empty else 0,
+        "municipios_nao_identificados": int((~df_det["_mun_ok"]).sum()) if not df_det.empty else 0,
+        "municipios_distintos": sorted(df_det["MUNICÍPIO"].unique().tolist()) if not df_det.empty else [],
     }
 
-    return df, resumo
+    return df_det, df_res, resumo
 
 
 # ---------------------------------------------------------------------------
-# Exportação do XLS atualizado
+# Exportação Excel
 # ---------------------------------------------------------------------------
-def export_relatorio_atualizado(
-    df: pd.DataFrame,
-    meta: dict,
+def export_ocorrencias_sedu(
+    df_det: pd.DataFrame,
+    df_res: pd.DataFrame,
     resumo: dict,
+    competencia: str = "",
 ) -> bytes:
-    """
-    Gera o XLSX final:
-      • Aba 1: Relatório com a coluna INSAL. preenchida (mesmo layout do original).
-      • Aba 2: Não Encontrados (para revisão manual).
-      • Aba 3: Resumo.
-    """
+    """Gera o XLSX final com as abas Detalhada, Resumida, A Revisar e Resumo."""
     buf = io.BytesIO()
+    import xlsxwriter
     wb = xlsxwriter.Workbook(buf, {"in_memory": True, "nan_inf_to_errors": True})
 
-    # -------- Formatos --------
     fmt_title = wb.add_format({
-        "bold": True, "font_size": 14, "bg_color": "#0E2A47",
-        "font_color": "white", "align": "center", "valign": "vcenter", "border": 1,
-    })
-    fmt_period = wb.add_format({
-        "italic": True, "font_size": 10, "align": "left",
-        "font_color": "#0E2A47",
+        "bold": True, "font_size": 13, "bg_color": "#0E2A47",
+        "font_color": "white", "align": "center", "valign": "vcenter",
     })
     fmt_header = wb.add_format({
         "bold": True, "bg_color": "#BFD7EA", "font_color": "#0E2A47",
         "border": 1, "align": "center", "valign": "vcenter", "text_wrap": True,
     })
-    fmt_cell = wb.add_format({"border": 1, "valign": "vcenter"})
-    fmt_cell_ok = wb.add_format({
-        "border": 1, "valign": "vcenter", "bg_color": "#D9EAD3",
-    })  # verde claro (encontrado)
-    fmt_cell_naofound = wb.add_format({
-        "border": 1, "valign": "vcenter", "bg_color": "#FFF2CC",
-        "font_color": "#7A5900",
-    })  # amarelo (não encontrado)
-    fmt_insal_ok = wb.add_format({
-        "border": 1, "valign": "vcenter", "bg_color": "#BEE5B0",
-        "bold": True, "align": "center",
+    fmt_ok = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#D9EAD3"})
+    fmt_rev = wb.add_format({
+        "border": 1, "valign": "vcenter", "bg_color": "#FFF2CC", "font_color": "#7A5900",
     })
-    fmt_insal_missing = wb.add_format({
-        "border": 1, "valign": "vcenter", "bg_color": "#FFC9A8",
-        "align": "center", "italic": True, "font_color": "#7A3700",
+    fmt_insal = wb.add_format({
+        "border": 1, "valign": "vcenter", "align": "center", "bold": True,
+        "bg_color": "#BEE5B0",
     })
+    fmt_insal_rev = wb.add_format({
+        "border": 1, "valign": "vcenter", "align": "center", "italic": True,
+        "bg_color": "#FFC9A8", "font_color": "#7A3700",
+    })
+    fmt_center = wb.add_format({"border": 1, "valign": "vcenter", "align": "center"})
+    fmt_center_ok = wb.add_format({"border": 1, "valign": "vcenter", "align": "center", "bg_color": "#D9EAD3"})
+    fmt_center_rev = wb.add_format({"border": 1, "valign": "vcenter", "align": "center", "bg_color": "#FFF2CC", "font_color": "#7A5900"})
+    fmt_mun_rev = wb.add_format({"border": 1, "valign": "vcenter", "bg_color": "#FFC9A8", "bold": True, "font_color": "#7A3700"})
 
-    # ============ Aba 1: Relatório atualizado ============
-    ws = wb.add_worksheet("Relatório Atualizado")
-    ws.set_zoom(90)
-
-    # Colunas para exibir (dropar a coluna auxiliar _status_insal)
-    display_cols = [c for c in df.columns if c != "_status_insal"]
-
-    # Título (mesmo do original)
-    titulo = meta.get("titulo", "FALTAS E COBERTURAS")
-    n_cols = len(display_cols)
-    if n_cols > 1:
-        ws.merge_range(0, 0, 0, n_cols - 1, titulo, fmt_title)
-    else:
-        ws.write(0, 0, titulo, fmt_title)
-    ws.set_row(0, 28)
-
-    # Período
-    periodo = meta.get("periodo", "")
-    if periodo and n_cols > 1:
-        ws.merge_range(1, 0, 1, n_cols - 1, periodo, fmt_period)
-    elif periodo:
-        ws.write(1, 0, periodo, fmt_period)
-
-    # Cabeçalho (linha 2 zero-indexed, ou seja, linha 3 no Excel)
-    header_row = 3
-    for j, c in enumerate(display_cols):
-        ws.write(header_row, j, str(c), fmt_header)
-    ws.set_row(header_row, 22)
-
-    # Localizar índice da coluna INSAL. e da coluna auxiliar de status
-    insal_col_name = resumo["col_insal"]
-    insal_col_idx = display_cols.index(insal_col_name) if insal_col_name in display_cols else None
-    status_series = df["_status_insal"] if "_status_insal" in df.columns else None
-
-    # Dados
-    for i in range(len(df)):
-        excel_row = header_row + 1 + i
-        status_val = status_series.iloc[i] if status_series is not None else ""
-        # Escolher formato da linha
-        if status_val == "NÃO ENCONTRADO":
-            row_fmt = fmt_cell_naofound
-        elif status_val == "OK":
-            row_fmt = fmt_cell_ok
+    def _write_sheet(df: pd.DataFrame, sheet: str, titulo: str, center_cols: tuple = ()):
+        ws = wb.add_worksheet(sheet)
+        ws.set_zoom(90)
+        cols = [c for c in df.columns if not c.startswith("_")]
+        n = max(len(cols) - 1, 0)
+        if len(cols) > 1:
+            ws.merge_range(0, 0, 0, n, titulo, fmt_title)
         else:
-            row_fmt = fmt_cell
+            ws.write(0, 0, titulo, fmt_title)
+        ws.set_row(0, 26)
 
-        for j, c in enumerate(display_cols):
-            val = df.iloc[i][c]
-            if pd.isna(val):
-                val = ""
-            elif isinstance(val, pd.Timestamp):
-                val = val.strftime("%d/%m/%Y")
-            elif hasattr(val, "strftime"):
-                val = val.strftime("%d/%m/%Y")
+        for j, c in enumerate(cols):
+            ws.write(2, j, c, fmt_header)
+        ws.set_row(2, 22)
 
-            # Destaque especial na célula da coluna INSAL.
-            if insal_col_idx is not None and j == insal_col_idx:
-                if status_val == "OK":
-                    ws.write(excel_row, j, val, fmt_insal_ok)
-                elif status_val == "NÃO ENCONTRADO":
-                    ws.write(excel_row, j, "⚠️ REVISAR", fmt_insal_missing)
-                else:
-                    ws.write(excel_row, j, val, row_fmt)
-            else:
-                ws.write(excel_row, j, val, row_fmt)
+        idx_status = cols.index("STATUS") if "STATUS" in cols else None
+        idx_insal = cols.index("INSAL.") if "INSAL." in cols else None
+        idx_mun = cols.index("MUNICÍPIO") if "MUNICÍPIO" in cols else None
 
-    # Largura das colunas
-    for j, c in enumerate(display_cols):
-        max_len = max(
-            len(str(c)),
-            int(df[c].astype(str).str.len().clip(upper=60).max() or 10) if len(df) else 10,
-        )
-        ws.set_column(j, j, min(max_len + 3, 60))
+        for i in range(len(df)):
+            er = 3 + i
+            revisar = idx_status is not None and df.iloc[i, idx_status] != "OK"
+            for j, c in enumerate(cols):
+                val = df.iloc[i][c]
+                if pd.isna(val):
+                    val = ""
+                base = fmt_rev if revisar else fmt_ok
+                if c in center_cols:
+                    base = fmt_center_rev if revisar else fmt_center_ok
+                if idx_insal is not None and j == idx_insal:
+                    base = fmt_insal_rev if revisar else fmt_insal
+                if idx_mun is not None and j == idx_mun and val == "⚠️ REVISAR":
+                    base = fmt_mun_rev
+                ws.write(er, j, val, base)
 
-    ws.freeze_panes(header_row + 1, 0)
-    if len(df) > 0:
-        ws.autofilter(header_row, 0, header_row + len(df), len(display_cols) - 1)
+        for j, c in enumerate(cols):
+            max_len = max(len(str(c)), int(df[c].astype(str).str.len().clip(upper=70).max() or 10) if len(df) else 10)
+            ws.set_column(j, j, min(max_len + 3, 65))
+        ws.freeze_panes(3, 0)
+        if len(df):
+            ws.autofilter(2, 0, 2 + len(df), len(cols) - 1)
 
-    # ============ Aba 2: Não Encontrados ============
-    ws2 = wb.add_worksheet("Não Encontrados")
-    ws2.set_zoom(90)
-    ws2.write(0, 0, "Colaboradores sem contracheque correspondente", fmt_title)
-    ws2.set_row(0, 24)
-    ws2.write(2, 0, "Nome do Ausente (revisar manualmente)", fmt_header)
-    ws2.set_row(2, 20)
-    ws2.set_column(0, 0, 55)
+    titulo_sfx = f" — {competencia}" if competencia else ""
 
-    for i, nome in enumerate(resumo.get("nomes_nao_encontrados", []), start=3):
-        ws2.write(i, 0, nome, fmt_cell_naofound)
+    _write_sheet(
+        df_det, "Detalhada",
+        f"FALTAS E COBERTURAS — SEDU (Detalhada){titulo_sfx}",
+        center_cols=("DATA INICIAL", "DATA FINAL", "DIAS CORRIDOS", "CPF"),
+    )
+    _write_sheet(
+        df_res, "Resumida",
+        f"FALTAS E COBERTURAS — SEDU (Resumida){titulo_sfx}",
+        center_cols=("CPF", "TOTAL DE DIAS"),
+    )
 
-    # ============ Aba 3: Resumo ============
-    ws3 = wb.add_worksheet("Resumo")
-    ws3.set_zoom(100)
-    ws3.merge_range(0, 0, 0, 1, "Resumo da Atualização de Insalubridade", fmt_title)
-    ws3.set_row(0, 28)
-    ws3.set_column(2, 2, 5)  # coluna extra para o merge não reclamar
-    ws3.set_column(0, 0, 50)
-    ws3.set_column(1, 1, 18)
+    # Aba A Revisar
+    df_rev = df_res[df_res["STATUS"] != "OK"].copy() if not df_res.empty else df_res.iloc[0:0]
+    _write_sheet(df_rev, "A Revisar", f"Pessoas para revisão manual{titulo_sfx}",
+                 center_cols=("CPF", "TOTAL DE DIAS"))
 
-    ws3.write(2, 0, "Métrica", fmt_header)
-    ws3.write(2, 1, "Valor", fmt_header)
-
-    linhas = [
-        ("Total de linhas na planilha",                resumo["total_linhas"]),
-        ("Linhas com INSAL. preenchida",               resumo["linhas_preenchidas"]),
-        ("Linhas sem INSAL. (não encontradas)",        resumo["linhas_nao_encontradas"]),
-        ("Colaboradores únicos na planilha",           resumo["colaboradores_unicos_planilha"]),
-        ("Colaboradores encontrados nos contracheques", resumo["colaboradores_encontrados"]),
-        ("Colaboradores NÃO encontrados",              resumo["colaboradores_nao_encontrados"]),
-        ("Contracheques com INSAL. detectada",         resumo["contracheques_com_insal"]),
+    # Aba Resumo
+    ws4 = wb.add_worksheet("Resumo")
+    ws4.set_column(0, 0, 52)
+    ws4.set_column(1, 1, 20)
+    ws4.merge_range(0, 0, 0, 1, f"Resumo do Processamento{titulo_sfx}", fmt_title)
+    ws4.set_row(0, 26)
+    ws4.write(2, 0, "Métrica", fmt_header)
+    ws4.write(2, 1, "Valor", fmt_header)
+    linhas_res = [
+        ("Ocorrências SEDU na planilha", resumo["total_ocorrencias_sedu"]),
+        ("Pessoas únicas (aba Resumida)", resumo["pessoas_unicas"]),
+        ("Contracheques processados", resumo["contracheques_total"]),
+        ("Contracheques com INSAL. detectada", resumo["contracheques_com_insal"]),
+        ("Pessoas com INSAL. preenchida", resumo["pessoas_ok"]),
+        ("Pessoas para revisar", resumo["pessoas_revisar"]),
+        ("Ocorrências com município não identificado", resumo["municipios_nao_identificados"]),
+        ("Municípios encontrados", ", ".join(resumo["municipios_distintos"])),
     ]
-    for i, (k, v) in enumerate(linhas, start=3):
-        ws3.write(i, 0, k, fmt_cell)
-        fmt_val = fmt_insal_missing if ("NÃO encontrados" in k and v > 0) else fmt_cell
-        ws3.write(i, 1, v, fmt_val)
+    for i, (k, v) in enumerate(linhas_res, start=3):
+        ws4.write(i, 0, k, fmt_center)
+        ws4.write(i, 1, v, fmt_center)
+    ws4.set_row(len(linhas_res) + 2, 60)
 
     wb.close()
     buf.seek(0)
