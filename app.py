@@ -26,6 +26,7 @@ from comparator import (
 )
 from excel_exporter import export_to_excel
 from insalubridade_updater import (
+    carregar_mapa_municipios,
     export_ocorrencias_sedu,
     filtrar_sedu,
     processar_ocorrencias_sedu,
@@ -544,6 +545,13 @@ elif modulo == "🧪 Atualizar Insalubridade":
                 accept_multiple_files=True, key="upl_pdfs_m2",
             )
 
+        st.markdown("#### 4️⃣ Mapa Posto → Município (opcional)")
+        st.caption("Se não enviar, uso o **mapa oficial SEDU** já embutido no app (152 postos verificados).")
+        mapa_file_m2 = st.file_uploader(
+            "Planilha de referência de municípios (.xls/.xlsx)",
+            type=["xls", "xlsx"], key="upl_mapa_m2",
+        )
+
         st.markdown("---")
         processar_m2 = st.button("🧪 Gerar Planilha SEDU", type="primary", use_container_width=True)
 
@@ -622,9 +630,18 @@ elif modulo == "🧪 Atualizar Insalubridade":
         )
         st.session_state["contracheques_m2"] = contracheques_m2
 
-        with st.spinner("🔍 Filtrando SEDU, inferindo municípios e preenchendo INSAL..."):
+        mapa_mun = None
+        if mapa_file_m2 is not None:
+            try:
+                mapa_mun = carregar_mapa_municipios(mapa_file_m2.getvalue())
+            except Exception as exc:
+                st.error(f"⛔ Erro ao ler o mapa de municípios: {exc}")
+                st.stop()
+
+        with st.spinner("🔍 Filtrando SEDU, mapeando municípios e preenchendo INSAL..."):
             df_det, df_res, resumo_m2 = processar_ocorrencias_sedu(
                 st.session_state["df_norm_m2"], contracheques_m2,
+                municipio_map=mapa_mun,
             )
         st.session_state["df_det"] = df_det
         st.session_state["df_res"] = df_res

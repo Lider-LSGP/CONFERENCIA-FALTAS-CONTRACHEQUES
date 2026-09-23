@@ -15,7 +15,7 @@ Confronta a **planilha de ocorrências** com os **contracheques em PDF** e ident
 Gera a planilha SEDU de faltas/coberturas com insalubridade preenchida:
 - Entrada: **planilha geral de ocorrências** + **TODOS os contracheques do mês** (ZIP)
 - Filtra apenas postos de trabalho que começam com **SEDU**
-- Infere o **MUNICÍPIO** a partir do nome do posto (dicionário com os 78 municípios do ES + bairros conhecidos: Carapina→Serra, Flexal→Cariacica, Praia da Costa→Vila Velha, etc.)
+- Resolve o **MUNICÍPIO** pelo **mapa oficial embutido** (152 postos SEDU verificados, saída em MAIÚSCULAS) — com fallback para inferência por nome e opção de upload de um mapa atualizado na sidebar
 - Puxa a **INSALUBRIDADE** (20%/40%) de cada contracheque, cruzando por **CPF** (fallback por nome)
 - Quem não tem contracheque correspondente fica marcado **⚠️ REVISAR**
 

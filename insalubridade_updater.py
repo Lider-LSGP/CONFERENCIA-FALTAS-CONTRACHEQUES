@@ -33,6 +33,12 @@ from typing import Optional
 
 import pandas as pd
 
+# Mapa oficial posto -> municipio (verificado). Prioridade sobre a inferencia por nome.
+try:
+    from postos_map import POSTO_MUNICIPIO_OFICIAL
+except ImportError:
+    POSTO_MUNICIPIO_OFICIAL = {}
+
 
 # ---------------------------------------------------------------------------
 # Normalização de texto
@@ -127,34 +133,73 @@ _ALIAS_REGEXES = sorted(
 )
 
 
-def inferir_municipio(posto: Optional[str]) -> tuple[str, bool]:
+def inferir_municipio(posto: Optional[str], municipio_map: Optional[dict] = None) -> tuple[str, bool]:
     """
-    Infere o município a partir do nome do posto de trabalho.
+    Resolve o municipio a partir do nome do posto de trabalho.
 
-    Returns:
-        (municipio, encontrado): município formatado (Title Case) e flag.
-        Se não encontrar, retorna ("⚠️ REVISAR", False).
+    Ordem de resolucao:
+      1. Match EXATO no mapa oficial (planilha POSTOS - SEDU - MUNICIPIOS
+         embutida no app, ou mapa enviado pelo usuario via sidebar).
+      2. Inferencia por municipio/bairro contido no nome do posto.
+
+    Retorna o municipio sempre em LETRA MAIUSCULA.
     """
     norm = normalize_text(posto)
     if not norm:
         return "⚠️ REVISAR", False
+
+    mapa = municipio_map if municipio_map is not None else POSTO_MUNICIPIO_OFICIAL
+    hit = mapa.get(norm)
+    if hit:
+        return normalize_text(hit), True
+
     for rx, canon in _ALIAS_REGEXES:
         if rx.search(norm):
-            # Title Case preservando "de/do/da" minúsculos
-            pretty = " ".join(
-                w if w.lower() in ("de", "do", "da", "dos", "das") else w.capitalize()
-                for w in canon.split()
-            )
-            # Primeira palavra sempre capitalizada
-            parts = pretty.split(" ")
-            parts[0] = parts[0].capitalize()
-            return " ".join(parts), True
+            return canon, True  # canon ja e maiusculo
+
     return "⚠️ REVISAR", False
 
 
-# ---------------------------------------------------------------------------
-# Consolidação de períodos: "01-15/10, 17-18/10, 20/10"
-# ---------------------------------------------------------------------------
+def carregar_mapa_municipios(file_bytes: bytes) -> dict:
+    """
+    Le a planilha de referencia (Posto -> Municipio) enviada pelo usuario e
+    devolve {posto_normalizado: MUNICIPIO_MAIUSCULO}, mesclado sobre o mapa
+    oficial embutido (o upload tem prioridade).
+    """
+    df = None
+    for engine in ("openpyxl", "xlrd", "calamine"):
+        try:
+            df = pd.read_excel(io.BytesIO(file_bytes), engine=engine, header=None)
+            break
+        except Exception:
+            continue
+    if df is None:
+        raise RuntimeError("Nao foi possivel ler a planilha de municipios.")
+
+    col_nome = col_mun = None
+    start = 0
+    for i in range(min(10, len(df))):
+        vals = [normalize_text(v) for v in df.iloc[i].tolist()]
+        for j, v in enumerate(vals):
+            if v == "NOME" or v.startswith("NOME "):
+                col_nome = j
+            if "MUNICIPIO" in v:
+                col_mun = j
+        if col_nome is not None and col_mun is not None:
+            start = i + 1
+            break
+    if col_nome is None or col_mun is None:
+        col_nome, col_mun, start = 1, 2, 1
+
+    mapa = dict(POSTO_MUNICIPIO_OFICIAL)
+    for i in range(start, len(df)):
+        nome = normalize_text(df.iat[i, col_nome])
+        mun = normalize_text(df.iat[i, col_mun])
+        if nome and mun:
+            mapa[nome] = mun
+    return mapa
+
+
 def consolidar_periodos(datas: list[pd.Timestamp]) -> str:
     """
     Consolida uma lista de datas em texto compacto.
@@ -201,6 +246,7 @@ def filtrar_sedu(df_norm: pd.DataFrame) -> pd.DataFrame:
 def processar_ocorrencias_sedu(
     df_norm: pd.DataFrame,
     contracheques: list,
+    municipio_map: Optional[dict] = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """
     Gera as tabelas Detalhada e Resumida de ocorrências SEDU com INSAL.
@@ -227,7 +273,7 @@ def processar_ocorrencias_sedu(
     linhas = []
     for _, row in df_sedu.iterrows():
         posto = str(row.get("posto", "") or "").strip()
-        municipio, _mun_ok = inferir_municipio(posto)
+        municipio, _mun_ok = inferir_municipio(posto, municipio_map)
 
         nome = str(row.get("colaborador", "") or "").strip()
         cpf_fmt = row.get("cpf_fmt") or ""
