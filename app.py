@@ -30,6 +30,7 @@ from insalubridade_updater import (
     export_ocorrencias_sedu,
     filtrar_sedu,
     processar_ocorrencias_sedu,
+    read_relatorio_ocorrencias,
 )
 from spreadsheet_parser import (
     filter_faltas_injustificadas,
@@ -497,14 +498,15 @@ elif modulo == "🧪 Atualizar Insalubridade":
 
     with st.sidebar:
         st.markdown("### ⚙️ Configuração")
-        st.markdown("#### 1️⃣ Planilha Geral de Ocorrências")
+        st.markdown("#### 1️⃣ Relatório de Ocorrências")
         st.caption(
-            "A mesma planilha de ocorrências do sistema (usada no módulo 1). "
-            "O app filtra automaticamente apenas os postos que começam com **SEDU**."
+            "Aceita os **dois formatos** do sistema: o **Sintético** (com matrícula) "
+            "e o **Simplificado** (Faltas e Coberturas). "
+            "O app detecta automaticamente e filtra apenas postos **SEDU**."
         )
         oc_file_m2 = st.file_uploader(
-            "Planilha de ocorrências (.xls, .xlsx ou .csv)",
-            type=["xls", "xlsx", "csv"], key="upl_oc_m2",
+            "Relatório de ocorrências (.xls ou .xlsx)",
+            type=["xls", "xlsx"], key="upl_oc_m2",
         )
 
         st.markdown("#### 2️⃣ Período")
@@ -575,35 +577,33 @@ elif modulo == "🧪 Atualizar Insalubridade":
             st.error("⛔ Envie o ZIP ou os PDFs dos contracheques.")
             st.stop()
 
-        with st.status("📊 Lendo a planilha de ocorrências...", expanded=True) as status:
+        with st.status("📊 Lendo o relatório de ocorrências...", expanded=True) as status:
             try:
-                if oc_file_m2.name.lower().endswith("csv"):
-                    df_raw = read_spreadsheet(oc_file_m2.getvalue())
-                else:
-                    df_raw = read_spreadsheet(io.BytesIO(oc_file_m2.getvalue()))
-                df_norm_m2, col_map_m2 = normalize_dataframe(df_raw)
-                st.write(f"✅ Planilha carregada: **{len(df_raw)} linhas**")
-
-                if "posto" not in col_map_m2:
-                    status.update(label="❌ Coluna 'Posto de Trabalho' não encontrada", state="error")
-                    st.error(
-                        "A planilha precisa ter a coluna **Posto de Trabalho** "
-                        "(é dela que o app filtra SEDU e infere o município)."
-                    )
-                    st.stop()
+                df_norm_m2, meta_m2 = read_relatorio_ocorrencias(oc_file_m2.getvalue())
+                st.write(f"✅ Relatório carregado: **{meta_m2.get('linhas', 0)} linhas**")
+                st.write(f"📋 Formato detectado: **{meta_m2.get('formato', '').upper()}**")
+                if meta_m2.get("titulo"):
+                    st.write(f"📝 {meta_m2['titulo']}")
+                if meta_m2.get("periodo"):
+                    st.write(f"🗓️ {meta_m2['periodo']}")
+                if meta_m2.get("formato") == "sintetico":
+                    st.write(f"🆔 Linhas com matrícula: **{meta_m2.get('com_matricula', 0)}**")
 
                 if filtrar_periodo_m2:
-                    df_norm_m2 = filter_periodo(df_norm_m2, mes_m2, int(ano_m2))
-                    st.write(f"🗓️ Após filtro de período: **{len(df_norm_m2)} linhas**")
+                    ini, fim = get_periodo_competencia(mes_m2, int(ano_m2))
+                    df_norm_m2 = df_norm_m2[
+                        (df_norm_m2["data_ini"] >= ini) & (df_norm_m2["data_ini"] <= fim)
+                    ].copy()
+                    st.write(f"🗓️ Após filtro de período ({ini:%d/%m} a {fim:%d/%m}): **{len(df_norm_m2)} linhas**")
 
-                from insalubridade_updater import filtrar_sedu
                 df_sedu_prev = filtrar_sedu(df_norm_m2)
                 st.write(f"🎯 Ocorrências em postos **SEDU**: **{len(df_sedu_prev)}**")
 
                 st.session_state["df_norm_m2"] = df_norm_m2
-                status.update(label="✅ Planilha processada", state="complete", expanded=False)
+                st.session_state["meta_m2"] = meta_m2
+                status.update(label="✅ Relatório processado", state="complete", expanded=False)
             except Exception as exc:
-                status.update(label="❌ Erro ao ler planilha", state="error")
+                status.update(label="❌ Erro ao ler relatório", state="error")
                 st.exception(exc)
                 st.stop()
 
